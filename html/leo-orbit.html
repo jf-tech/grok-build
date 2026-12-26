@@ -44,6 +44,19 @@
     cursor: grab;
   }
   body.dragging #stage canvas { cursor: grabbing; }
+  #draw {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+  body.drawing #draw {
+    pointer-events: auto;
+    cursor: crosshair;
+  }
+  body.drawing #stage canvas { cursor: crosshair; }
   #veil {
     position: absolute;
     inset: 0;
@@ -199,7 +212,12 @@
     font-family: ui-monospace, "SF Mono", monospace;
     font-variant-numeric: tabular-nums;
   }
-  .row { display: flex; gap: 8px; margin-bottom: 10px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  button:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+  button:disabled:hover { border-color: var(--line); }
   button {
     background: transparent;
     color: var(--ink);
@@ -247,6 +265,59 @@
   }
   .globe-label.prime { color: #ffd27a; }
   .globe-label.an { color: #ff8fa0; }
+  .globe-label.city {
+    color: #f4f7fb;
+    font-size: 10px;
+    letter-spacing: 0.02em;
+  }
+  #map-load {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    display: grid;
+    place-items: center;
+    background: rgba(5, 7, 12, 0.42);
+    pointer-events: none;
+  }
+  #map-load[hidden] { display: none; }
+  .map-load-card {
+    min-width: 220px;
+    padding: 14px 16px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: rgba(8, 12, 20, 0.92);
+    text-align: center;
+  }
+  .spinner {
+    width: 22px;
+    height: 22px;
+    margin: 0 auto 8px;
+    border-radius: 50%;
+    border: 2px solid rgba(190, 214, 255, 0.2);
+    border-top-color: var(--cyan);
+    animation: spin 0.8s linear infinite;
+  }
+  #map-load-label {
+    color: var(--ink);
+    font-size: 12.5px;
+  }
+  .map-load-track {
+    margin-top: 8px;
+    height: 4px;
+    border-radius: 999px;
+    background: #243044;
+    overflow: hidden;
+  }
+  #map-load-bar {
+    display: block;
+    width: 0%;
+    height: 100%;
+    background: var(--cyan);
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .spinner { animation: none; border-top-color: rgba(190, 214, 255, 0.2); border-color: var(--cyan); }
+  }
   #boot-error {
     position: fixed;
     z-index: 3;
@@ -320,6 +391,14 @@
     </svg>
   </button>
   <div id="veil"></div>
+  <canvas id="draw" aria-hidden="true"></canvas>
+  <div id="map-load" role="status" aria-live="polite">
+    <div class="map-load-card">
+      <div class="spinner" aria-hidden="true"></div>
+      <div id="map-load-label">Loading Earth map</div>
+      <div class="map-load-track"><div id="map-load-bar"></div></div>
+    </div>
+  </div>
 </div>
 <aside id="panel">
   <div class="panel-scroll">
@@ -375,6 +454,15 @@
     <button id="play" type="button" aria-pressed="true">Pause motion</button>
     <button id="reset" type="button">Reset view</button>
   </div>
+  <div class="row">
+    <button id="map-info" type="button" aria-pressed="true">Hide map info</button>
+  </div>
+  <div class="row">
+    <button id="draw-toggle" type="button" aria-pressed="false">Draw</button>
+    <button id="draw-undo" type="button" disabled>Undo</button>
+    <button id="draw-redo" type="button" disabled>Redo</button>
+    <button id="draw-clear" type="button" disabled>Clear</button>
+  </div>
 
   <div class="legend">
     <span><i style="background:#3ee0ff"></i>Orbit</span>
@@ -383,7 +471,7 @@
     <span><i style="background:#7aa2ff"></i>Descending node</span>
   </div>
   <p class="note" id="scale-note"></p>
-  <p class="note" id="help-note">Drag to rotate. Right-drag, Shift-drag, or two fingers to move. Scroll to zoom. Click the globe or press Space to pause.</p>
+  <p class="note" id="help-note">Drag to rotate. Right-drag, Shift-drag, or two fingers to move. Scroll to zoom. Use Pause motion to stop the spin. Turn on Draw to sketch yellow lines on the view.</p>
   </div>
 </aside>
 <div id="boot-error" hidden></div>
@@ -400,6 +488,9 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+import { Line2 } from 'three/addons/lines/Line2.js';
+import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
 
 window.addEventListener('error', (event) => {
   const el = document.getElementById('boot-error');
@@ -446,7 +537,8 @@ const scaleNote = document.getElementById('scale-note');
 
 scaleNote.textContent =
   `Drawn at ${ALT_KM.toLocaleString('en-US')} km, still inside LEO, so the path stays clear of the surface. ` +
-  'The ground track is the same curve at any altitude.';
+  'The ground track is the same curve at any altitude. ' +
+  'Earth map: NASA Blue Marble Next Generation, topography and bathymetry.';
 
 function clamp(n, a, b) { return Math.min(b, Math.max(a, n)); }
 function wrap180(deg) {
@@ -585,6 +677,10 @@ function fitDistance(aspect) {
   const distH = 1.65 / tanHalf;
   return Math.min(controls.maxDistance, Math.max(HOME_DIST, distW, distH));
 }
+let orbitLineMat = null;
+let groundLineMat = null;
+let drawSurfaceReady = false;
+const lineResolution = new THREE.Vector2();
 function layoutView() {
   const width = Math.max(1, stage.clientWidth);
   const height = Math.max(1, stage.clientHeight);
@@ -592,6 +688,12 @@ function layoutView() {
   camera.updateProjectionMatrix();
   renderer.setSize(width, height, false);
   labelRenderer.setSize(width, height);
+  if (orbitLineMat) {
+    const buf = renderer.getDrawingBufferSize(lineResolution);
+    orbitLineMat.resolution.copy(buf);
+    groundLineMat.resolution.copy(buf);
+  }
+  if (drawSurfaceReady) resizeDrawSurface();
   home.copy(HOME_DIR).multiplyScalar(fitDistance(camera.aspect));
   if (viewIsHome) {
     camera.position.copy(home);
@@ -772,6 +874,109 @@ placeLabel('90° E', '', 0, 90, 1.46);
 placeLabel('180°', '', 0, 180, 1.46);
 placeLabel('90° W', '', 0, -90, 1.46);
 
+const mapGroup = new THREE.Group();
+globe.add(mapGroup);
+const cityLabels = [];
+const cityDotGeom = new THREE.SphereGeometry(0.007, 10, 8);
+const cityDotMat = new THREE.MeshBasicMaterial({ color: 0xfff4d2 });
+const borderMat = new THREE.LineBasicMaterial({
+  color: 0xf7fbff,
+  transparent: true,
+  opacity: 0.78
+});
+const BORDER_R = EARTH_R * 1.008;
+const borderScratchA = new THREE.Vector3();
+const borderScratchB = new THREE.Vector3();
+
+function lonDelta(lon1, lon2) {
+  let d = lon2 - lon1;
+  if (d > 180) d -= 360;
+  if (d < -180) d += 360;
+  return d;
+}
+
+function addBorderSegment(lon1, lat1, lon2, lat2, positions) {
+  if (Math.abs(lon2 - lon1) > 180) return;
+  latLonToVec(lat1, lon1, 1, borderScratchA);
+  latLonToVec(lat2, lon2, 1, borderScratchB);
+  const angle = borderScratchA.angleTo(borderScratchB);
+  const steps = Math.max(1, Math.ceil(angle / THREE.MathUtils.degToRad(1.2)));
+  const dlon = lonDelta(lon1, lon2);
+  let prev = latLonToVec(lat1, lon1, BORDER_R, new THREE.Vector3());
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const next = latLonToVec(lat1 + (lat2 - lat1) * t, lon1 + dlon * t, BORDER_R, new THREE.Vector3());
+    positions.push(prev.x, prev.y, prev.z, next.x, next.y, next.z);
+    prev = next;
+  }
+}
+
+function addBorderRing(ring, positions) {
+  for (let i = 1; i < ring.length; i++) {
+    const a = ring[i - 1];
+    const b = ring[i];
+    addBorderSegment(a[0], a[1], b[0], b[1], positions);
+  }
+}
+
+function addBorderGeometry(geom, positions) {
+  if (!geom) return;
+  if (geom.type === 'Polygon') {
+    for (const ring of geom.coordinates) addBorderRing(ring, positions);
+  } else if (geom.type === 'MultiPolygon') {
+    for (const poly of geom.coordinates) {
+      for (const ring of poly) addBorderRing(ring, positions);
+    }
+  }
+}
+
+function addCity(name, lat, lon, rank) {
+  const dot = new THREE.Mesh(cityDotGeom, cityDotMat);
+  dot.userData.screenScale = 1;
+  latLonToVec(lat, lon, EARTH_R * 1.014, dot.position);
+  mapGroup.add(dot);
+  const label = makeLabel(String(name).replace(/\s+/g, ' ').trim(), 'city');
+  latLonToVec(lat, lon, EARTH_R * 1.035, label.position);
+  mapGroup.add(label);
+  cityLabels.push({ label, rank });
+}
+
+async function loadMapInfo() {
+  const base = 'https://cdn.jsdelivr.net/gh/nvkelso/natural-earth-vector@v5.1.2/geojson/';
+  const [borderRes, cityRes] = await Promise.all([
+    fetch(base + 'ne_50m_admin_0_countries.geojson'),
+    fetch(base + 'ne_110m_populated_places_simple.geojson')
+  ]);
+  if (!borderRes.ok || !cityRes.ok) throw new Error('Map info failed to load');
+  const borders = await borderRes.json();
+  const places = await cityRes.json();
+  const positions = [];
+  for (const feature of borders.features || []) addBorderGeometry(feature.geometry, positions);
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  mapGroup.add(new THREE.LineSegments(geom, borderMat));
+  for (const feature of places.features || []) {
+    const props = feature.properties || {};
+    const rank = props.scalerank ?? 99;
+    if (rank > 2) continue;
+    const coords = feature.geometry && feature.geometry.coordinates;
+    if (!coords) continue;
+    addCity(props.name || props.nameascii || 'City', coords[1], coords[0], rank);
+  }
+}
+loadMapInfo().catch(() => {});
+
+const mapInfoBtn = document.getElementById('map-info');
+function setMapInfo(on) {
+  mapGroup.visible = on;
+  mapInfoBtn.setAttribute('aria-pressed', String(on));
+  mapInfoBtn.textContent = on ? 'Hide map info' : 'Show map info';
+}
+mapInfoBtn.addEventListener('click', (event) => {
+  event.stopPropagation();
+  setMapInfo(!mapGroup.visible);
+});
+
 const mats = {
   orbit: new THREE.MeshBasicMaterial({ color: 0x3ee0ff }),
   ground: new THREE.MeshBasicMaterial({ color: 0xffb703 }),
@@ -786,6 +991,31 @@ const mats = {
 const arrowGeom = new THREE.ConeGeometry(0.034, 0.12, 14);
 const markerGeom = new THREE.SphereGeometry(1, 22, 16);
 const sharedGeom = new Set([arrowGeom, markerGeom]);
+
+orbitLineMat = new LineMaterial({
+  color: 0x3ee0ff,
+  linewidth: 3,
+  worldUnits: false
+});
+groundLineMat = new LineMaterial({
+  color: 0xffb703,
+  linewidth: 2.25,
+  worldUnits: false
+});
+renderer.getDrawingBufferSize(lineResolution);
+orbitLineMat.resolution.copy(lineResolution);
+groundLineMat.resolution.copy(lineResolution);
+
+function curveLine(curve, material, segments) {
+  const positions = [];
+  for (let i = 0; i <= segments; i++) {
+    const p = curve.getPoint(i / segments);
+    positions.push(p.x, p.y, p.z);
+  }
+  const geom = new LineGeometry();
+  geom.setPositions(positions);
+  return new Line2(geom, material);
+}
 
 const orbitGroup = new THREE.Group();
 scene.add(orbitGroup);
@@ -803,9 +1033,11 @@ const satGlow = new THREE.Mesh(
   new THREE.MeshBasicMaterial({ color: 0x8af4ff, transparent: true, opacity: 0.35, depthWrite: false })
 );
 sat.add(satGlow, satCore);
+sat.userData.screenScale = 1;
 scene.add(sat);
 
 const nadir = new THREE.Mesh(markerGeom, mats.ground);
+nadir.userData.screenScale = 0.02;
 nadir.scale.setScalar(0.02);
 scene.add(nadir);
 
@@ -832,6 +1064,15 @@ function updateLabelVisibility() {
   };
   for (const label of placedLabels) showIfFacing(label, 0);
   showIfFacing(anLabel, -0.4);
+  const dist = camera.position.distanceTo(controls.target);
+  const maxRank = dist < 2.15 ? 2 : dist < 3.4 ? 1 : 0;
+  for (const city of cityLabels) {
+    if (!mapGroup.visible || city.rank > maxRank) {
+      city.label.element.style.visibility = 'hidden';
+      continue;
+    }
+    showIfFacing(city.label, 0.12);
+  }
 }
 
 function clearOrbitGroup() {
@@ -843,6 +1084,7 @@ function clearOrbitGroup() {
 
 function addMarker(material, scale, nu) {
   const mesh = new THREE.Mesh(markerGeom, material);
+  mesh.userData.screenScale = scale;
   mesh.scale.setScalar(scale);
   orbitPoint(ORBIT_R, state.inc, state.raan, nu, mesh.position);
   const outward = mesh.position.clone().normalize();
@@ -861,6 +1103,7 @@ function addArrow(curve, t) {
   const pos = curve.getPoint(t);
   const tan = curve.getTangent(t).normalize();
   const mesh = new THREE.Mesh(arrowGeom, mats.arrow);
+  mesh.userData.screenScale = 1;
   mesh.quaternion.setFromUnitVectors(UP, tan);
   mesh.position.copy(pos).addScaledVector(pos.clone().normalize(), 0.045);
   orbitGroup.add(mesh);
@@ -870,8 +1113,8 @@ function rebuild() {
   clearOrbitGroup();
   const orbitCurve = new OrbitCurve(ORBIT_R, state.inc, state.raan);
   const groundCurve = new OrbitCurve(EARTH_R * 1.03, state.inc, state.raan);
-  orbitGroup.add(new THREE.Mesh(new THREE.TubeGeometry(orbitCurve, 256, 0.02, 10, true), mats.orbit));
-  orbitGroup.add(new THREE.Mesh(new THREE.TubeGeometry(groundCurve, 256, 0.011, 8, true), mats.ground));
+  orbitGroup.add(curveLine(orbitCurve, orbitLineMat, 256));
+  orbitGroup.add(curveLine(groundCurve, groundLineMat, 256));
   for (const t of [0.12, 0.37, 0.62, 0.87]) addArrow(orbitCurve, t);
   addMarker(mats.an, 0.034, 0);
   addMarker(mats.dn, 0.028, Math.PI);
@@ -884,6 +1127,7 @@ function rebuild() {
     orbitGroup.add(parallel(maxLat, gridR, 128, mats.limit, true));
     orbitGroup.add(parallel(-maxLat, gridR, 128, mats.limit, true));
     const apex = new THREE.Mesh(markerGeom, mats.apex);
+    apex.userData.screenScale = 0.022;
     apex.scale.setScalar(0.022);
     orbitPoint(1, state.inc, state.raan, Math.PI / 2, apex.position);
     apex.position.normalize().multiplyScalar(EARTH_R * 1.03);
@@ -895,6 +1139,21 @@ function rebuild() {
 
   readLat.textContent = `±${maxLat.toFixed(1)}°`;
   updateCoverage();
+  updateScreenSizes();
+}
+
+function updateScreenSizes() {
+  const ref = Math.max(0.001, home.length());
+  const apply = (obj) => {
+    const base = obj.userData.screenScale;
+    if (base == null) return;
+    obj.getWorldPosition(worldScratch);
+    obj.scale.setScalar(base * camera.position.distanceTo(worldScratch) / ref);
+  };
+  orbitGroup.traverse(apply);
+  mapGroup.traverse(apply);
+  apply(sat);
+  apply(nadir);
 }
 
 function updateCoverage() {
@@ -982,37 +1241,173 @@ function setMotion(playing) {
   playBtn.setAttribute('aria-pressed', String(playing));
   playBtn.textContent = playing ? 'Pause motion' : 'Play motion';
 }
-function toggleMotion() {
-  setMotion(!state.playing);
-}
 playBtn.addEventListener('click', (event) => {
   event.stopPropagation();
-  toggleMotion();
+  setMotion(!state.playing);
 });
 
-window.addEventListener('keydown', (event) => {
-  if (event.code !== 'Space' || event.repeat) return;
-  const tag = document.activeElement && document.activeElement.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
+const drawCanvas = document.getElementById('draw');
+const drawCtx = drawCanvas.getContext('2d');
+const drawToggle = document.getElementById('draw-toggle');
+const drawUndoBtn = document.getElementById('draw-undo');
+const drawRedoBtn = document.getElementById('draw-redo');
+const drawClearBtn = document.getElementById('draw-clear');
+const DRAW_COLOR = '#ffe14a';
+let drawHistory = [[]];
+let drawIndex = 0;
+let drawStroke = null;
+let drawingOn = false;
+
+function currentStrokes() {
+  return drawHistory[drawIndex];
+}
+function syncDrawButtons() {
+  drawUndoBtn.disabled = drawIndex === 0;
+  drawRedoBtn.disabled = drawIndex >= drawHistory.length - 1;
+  drawClearBtn.disabled = currentStrokes().length === 0;
+}
+function pushDrawHistory(strokes) {
+  drawHistory = drawHistory.slice(0, drawIndex + 1);
+  drawHistory.push(strokes);
+  drawIndex = drawHistory.length - 1;
+  syncDrawButtons();
+  paintDraw();
+}
+function paintDraw() {
+  const width = drawCanvas.clientWidth;
+  const height = drawCanvas.clientHeight;
+  const dpr = drawCanvas.width / Math.max(1, width);
+  drawCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawCtx.clearRect(0, 0, width, height);
+  drawCtx.lineCap = 'round';
+  drawCtx.lineJoin = 'round';
+  const strokes = drawStroke ? currentStrokes().concat([drawStroke]) : currentStrokes();
+  for (const stroke of strokes) {
+    if (!stroke.length) continue;
+    drawCtx.beginPath();
+    drawCtx.moveTo(stroke[0].x * width, stroke[0].y * height);
+    for (let i = 1; i < stroke.length; i++) {
+      drawCtx.lineTo(stroke[i].x * width, stroke[i].y * height);
+    }
+    if (stroke.length === 1) {
+      drawCtx.lineTo(stroke[0].x * width + 0.01, stroke[0].y * height);
+    }
+    drawCtx.strokeStyle = 'rgba(5, 7, 12, 0.7)';
+    drawCtx.lineWidth = 5;
+    drawCtx.stroke();
+    drawCtx.strokeStyle = DRAW_COLOR;
+    drawCtx.lineWidth = 3;
+    drawCtx.stroke();
+  }
+}
+function resizeDrawSurface() {
+  if (!drawCanvas) return;
+  const width = Math.max(1, stage.clientWidth);
+  const height = Math.max(1, stage.clientHeight);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pixelW = Math.max(1, Math.round(width * dpr));
+  const pixelH = Math.max(1, Math.round(height * dpr));
+  if (drawCanvas.width !== pixelW || drawCanvas.height !== pixelH) {
+    drawCanvas.width = pixelW;
+    drawCanvas.height = pixelH;
+  }
+  paintDraw();
+}
+function drawPoint(event) {
+  const rect = drawCanvas.getBoundingClientRect();
+  return {
+    x: (event.clientX - rect.left) / Math.max(1, rect.width),
+    y: (event.clientY - rect.top) / Math.max(1, rect.height)
+  };
+}
+function setDrawing(on) {
+  drawingOn = on;
+  document.body.classList.toggle('drawing', on);
+  drawToggle.setAttribute('aria-pressed', String(on));
+  drawToggle.textContent = on ? 'Drawing' : 'Draw';
+  controls.enabled = !on;
+  if (!on && drawStroke) finishDrawStroke();
+}
+function finishDrawStroke() {
+  if (!drawStroke) return;
+  const stroke = drawStroke;
+  drawStroke = null;
+  if (!stroke.length) {
+    paintDraw();
+    return;
+  }
+  pushDrawHistory(currentStrokes().concat([stroke]));
+}
+drawToggle.addEventListener('click', (event) => {
+  event.stopPropagation();
+  setDrawing(!drawingOn);
+});
+drawUndoBtn.addEventListener('click', () => {
+  if (drawIndex === 0) return;
+  drawStroke = null;
+  drawIndex -= 1;
+  syncDrawButtons();
+  paintDraw();
+});
+drawRedoBtn.addEventListener('click', () => {
+  if (drawIndex >= drawHistory.length - 1) return;
+  drawStroke = null;
+  drawIndex += 1;
+  syncDrawButtons();
+  paintDraw();
+});
+drawClearBtn.addEventListener('click', () => {
+  if (!currentStrokes().length) return;
+  drawStroke = null;
+  pushDrawHistory([]);
+});
+drawCanvas.addEventListener('pointerdown', (event) => {
+  if (!drawingOn || event.button !== 0) return;
   event.preventDefault();
-  toggleMotion();
+  try { drawCanvas.setPointerCapture(event.pointerId); } catch (err) {}
+  drawStroke = [drawPoint(event)];
+  paintDraw();
 });
-
-let pointerDown = null;
-renderer.domElement.addEventListener('pointerdown', (event) => {
-  if (event.button !== 0) return;
-  pointerDown = { x: event.clientX, y: event.clientY, moved: false };
+drawCanvas.addEventListener('pointermove', (event) => {
+  if (!drawStroke) return;
+  const point = drawPoint(event);
+  const prev = drawStroke[drawStroke.length - 1];
+  const rect = drawCanvas.getBoundingClientRect();
+  const dx = (point.x - prev.x) * rect.width;
+  const dy = (point.y - prev.y) * rect.height;
+  if (Math.hypot(dx, dy) < 1.2) return;
+  drawStroke.push(point);
+  paintDraw();
 });
-window.addEventListener('pointermove', (event) => {
-  if (!pointerDown) return;
-  if (Math.hypot(event.clientX - pointerDown.x, event.clientY - pointerDown.y) > 6) pointerDown.moved = true;
+function endDrawPointer(event) {
+  if (!drawStroke) return;
+  try {
+    if (drawCanvas.hasPointerCapture(event.pointerId)) drawCanvas.releasePointerCapture(event.pointerId);
+  } catch (err) {}
+  finishDrawStroke();
+}
+drawCanvas.addEventListener('pointerup', endDrawPointer);
+drawCanvas.addEventListener('pointercancel', endDrawPointer);
+window.addEventListener('keydown', (event) => {
+  const tag = document.activeElement && document.activeElement.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  const key = event.key.toLowerCase();
+  const mod = event.metaKey || event.ctrlKey;
+  if (!mod) return;
+  if (key === 'z' && event.shiftKey) {
+    event.preventDefault();
+    drawRedoBtn.click();
+  } else if (key === 'z') {
+    event.preventDefault();
+    drawUndoBtn.click();
+  } else if (key === 'y') {
+    event.preventDefault();
+    drawRedoBtn.click();
+  }
 });
-window.addEventListener('pointerup', (event) => {
-  if (!pointerDown || event.button !== 0) return;
-  const tap = !pointerDown.moved;
-  pointerDown = null;
-  if (tap) toggleMotion();
-});
+syncDrawButtons();
+drawSurfaceReady = true;
+resizeDrawSurface();
 const panelEl = document.getElementById('panel');
 const panelToggle = document.getElementById('panel-toggle');
 function setPanelCollapsed(collapsed) {
@@ -1034,17 +1429,151 @@ renderer.domElement.addEventListener('dblclick', goHome);
 const loader = new THREE.TextureLoader();
 loader.setCrossOrigin('anonymous');
 const texBase = 'https://threejs.org/examples/textures/planets/';
+const earthMap4096 = 'https://unpkg.com/three-globe@2.41.4/example/img/earth-blue-marble.jpg';
+const earthMapPreview = 'https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/bmng-topography-bathymetry/july/world.topo.bathy.200407.3x5400x2700.jpg';
+const earthMapHi = 'https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/bmng-topography-bathymetry/july/world.topo.bathy.200407.3x21600x10800.jpg';
+let earthMapLevel = 0;
 function loadTex(name, onLoad, onError) {
   loader.load(texBase + name, onLoad, undefined, onError);
 }
-loadTex('earth_atmos_2048.jpg', (tex) => {
-  tex.colorSpace = THREE.SRGBColorSpace;
+function prepareEarthTexture(tex) {
+  if (tex.colorSpace !== THREE.SRGBColorSpace) {
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+  }
   tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+}
+function applyEarthMap(tex, level) {
+  if (level < earthMapLevel) {
+    tex.dispose();
+    return;
+  }
+  earthMapLevel = level;
+  prepareEarthTexture(tex);
+  const prev = earthMat.uniforms.map.value;
   earthMat.uniforms.map.value = tex;
   earthMat.uniforms.hasMap.value = 1;
-}, () => {
-  earthMat.uniforms.baseColor.value.set(0x1d4e86);
-});
+  if (prev && prev !== tex) prev.dispose();
+}
+function loadEarthMap2048() {
+  loadTex('earth_atmos_2048.jpg', (tex) => applyEarthMap(tex, 1), () => {
+    if (!earthMat.uniforms.map.value) earthMat.uniforms.baseColor.value.set(0x1d4e86);
+  });
+}
+function loadEarthMap4096() {
+  if (renderer.capabilities.maxTextureSize < 4096) {
+    loadEarthMap2048();
+    return;
+  }
+  loader.load(earthMap4096, (tex) => {
+    if (!tex.image || tex.image.width < 4096) {
+      tex.dispose();
+      loadEarthMap2048();
+      return;
+    }
+    applyEarthMap(tex, 2);
+  }, undefined, loadEarthMap2048);
+}
+function loadEarthMapPreview() {
+  if (renderer.capabilities.maxTextureSize < 5400) {
+    loadEarthMap4096();
+    return;
+  }
+  loader.load(earthMapPreview, (tex) => {
+    if (!tex.image || tex.image.width < 4096) {
+      tex.dispose();
+      loadEarthMap4096();
+      return;
+    }
+    applyEarthMap(tex, 3);
+  }, undefined, loadEarthMap4096);
+}
+const mapLoad = document.getElementById('map-load');
+const mapLoadLabel = document.getElementById('map-load-label');
+const mapLoadBar = document.getElementById('map-load-bar');
+function setMapLoad(label, fraction) {
+  mapLoad.hidden = false;
+  mapLoadLabel.textContent = label;
+  mapLoadBar.style.width = `${Math.round(clamp(fraction, 0, 1) * 100)}%`;
+}
+function hideMapLoad() {
+  mapLoadBar.style.width = '100%';
+  mapLoad.hidden = true;
+}
+async function readBlobWithProgress(res) {
+  const total = Number(res.headers.get('content-length')) || 0;
+  if (!res.body) return res.blob();
+  const reader = res.body.getReader();
+  const chunks = [];
+  let received = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.length;
+    setMapLoad('Loading Earth map', total ? 0.7 * received / total : 0.15);
+  }
+  return new Blob(chunks, { type: res.headers.get('content-type') || 'image/jpeg' });
+}
+function resizeMapInWorker(blob, maxSize) {
+  const source = `
+    self.onmessage = async (event) => {
+      try {
+        const blob = event.data.blob;
+        const maxSize = event.data.maxSize;
+        const probe = await createImageBitmap(blob);
+        const srcW = probe.width;
+        const srcH = probe.height;
+        const scale = Math.min(1, maxSize / srcW, maxSize / srcH);
+        const width = Math.max(1, Math.round(srcW * scale));
+        const height = Math.max(1, Math.round(srcH * scale));
+        probe.close();
+        const bitmap = (width === srcW && height === srcH)
+          ? await createImageBitmap(blob)
+          : await createImageBitmap(blob, { resizeWidth: width, resizeHeight: height, resizeQuality: 'high' });
+        self.postMessage({ bitmap }, [bitmap]);
+      } catch (err) {
+        self.postMessage({ error: String(err && err.message || err) });
+      }
+    };
+  `;
+  const worker = new Worker(URL.createObjectURL(new Blob([source], { type: 'text/javascript' })));
+  return new Promise((resolve, reject) => {
+    worker.onmessage = (event) => {
+      worker.terminate();
+      if (event.data.error) reject(new Error(event.data.error));
+      else resolve(event.data.bitmap);
+    };
+    worker.onerror = () => {
+      worker.terminate();
+      reject(new Error('Earth map worker failed'));
+    };
+    worker.postMessage({ blob, maxSize });
+  });
+}
+async function loadEarthMapHi() {
+  setMapLoad('Loading Earth map', 0.02);
+  const res = await fetch(earthMapHi, { mode: 'cors' });
+  if (!res.ok) throw new Error('Earth map download failed');
+  const blob = await readBlobWithProgress(res);
+  setMapLoad('Preparing Earth map', 0.78);
+  const bitmap = await resizeMapInWorker(blob, renderer.capabilities.maxTextureSize);
+  const canvas = document.createElement('canvas');
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  canvas.getContext('2d').drawImage(bitmap, 0, 0);
+  bitmap.close();
+  const tex = new THREE.Texture(canvas);
+  prepareEarthTexture(tex);
+  tex.needsUpdate = true;
+  setMapLoad('Preparing Earth map', 0.92);
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  renderer.initTexture(tex);
+  applyEarthMap(tex, 4);
+  hideMapLoad();
+}
+loadEarthMapPreview();
+loadEarthMapHi().catch(() => hideMapLoad());
 
 if (reducedMotion) {
   state.playing = false;
@@ -1072,6 +1601,7 @@ function frame() {
   updateSatellite(dt);
   updateCoverage();
   updateLabelVisibility();
+  updateScreenSizes();
   renderer.render(scene, camera);
   labelRenderer.render(scene, camera);
   requestAnimationFrame(frame);
