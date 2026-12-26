@@ -471,7 +471,7 @@
     <span><i style="background:#7aa2ff"></i>Descending node</span>
   </div>
   <p class="note" id="scale-note"></p>
-  <p class="note" id="help-note">Drag to rotate. Right-drag, Shift-drag, or two fingers to move. Scroll to zoom. Use Pause motion to stop the spin. Turn on Draw to sketch yellow lines on the view.</p>
+  <p class="note" id="help-note">Drag to rotate. Right-drag, Shift-drag, or two fingers to move. Scroll to zoom. Use Pause motion to stop the spin. Turn on Draw to sketch yellow lines on the globe.</p>
   </div>
 </aside>
 <div id="boot-error" hidden></div>
@@ -1247,15 +1247,29 @@ playBtn.addEventListener('click', (event) => {
 });
 
 const drawCanvas = document.getElementById('draw');
-const drawCtx = drawCanvas.getContext('2d');
 const drawToggle = document.getElementById('draw-toggle');
 const drawUndoBtn = document.getElementById('draw-undo');
 const drawRedoBtn = document.getElementById('draw-redo');
 const drawClearBtn = document.getElementById('draw-clear');
-const DRAW_COLOR = '#ffe14a';
+const DRAW_R = EARTH_R * 1.02;
+const drawGroup = new THREE.Group();
+globe.add(drawGroup);
+const drawLineMat = new LineMaterial({
+  color: 0xffe14a,
+  linewidth: 3,
+  worldUnits: false,
+  depthTest: true,
+  depthWrite: false,
+  toneMapped: false
+});
+const drawRaycaster = new THREE.Raycaster();
+const drawNdc = new THREE.Vector2();
+const drawSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), EARTH_R);
+const drawHit = new THREE.Vector3();
 let drawHistory = [[]];
 let drawIndex = 0;
 let drawStroke = null;
+let drawScreen = null;
 let drawingOn = false;
 
 function currentStrokes() {
@@ -1266,59 +1280,63 @@ function syncDrawButtons() {
   drawRedoBtn.disabled = drawIndex >= drawHistory.length - 1;
   drawClearBtn.disabled = currentStrokes().length === 0;
 }
+function copyStroke(stroke) {
+  return stroke.map((point) => ({ x: point.x, y: point.y, z: point.z }));
+}
+function syncDrawResolution() {
+  const buf = renderer.getDrawingBufferSize(lineResolution);
+  drawLineMat.resolution.copy(buf);
+}
+function clearDrawLines() {
+  while (drawGroup.children.length) {
+    const child = drawGroup.children[0];
+    drawGroup.remove(child);
+    child.geometry.dispose();
+  }
+}
+function addStrokeLine(stroke) {
+  if (!stroke.length) return;
+  const points = stroke.map((point) => new THREE.Vector3(point.x, point.y, point.z));
+  if (points.length === 1) {
+    const tip = points[0].clone();
+    tip.x += 0.002;
+    tip.normalize().multiplyScalar(DRAW_R);
+    points.push(tip);
+  }
+  const positions = [];
+  for (const point of points) positions.push(point.x, point.y, point.z);
+  const geom = new LineGeometry();
+  geom.setPositions(positions);
+  const line = new Line2(geom, drawLineMat);
+  line.renderOrder = 4;
+  drawGroup.add(line);
+}
+function rebuildDrawLines() {
+  clearDrawLines();
+  const strokes = drawStroke ? currentStrokes().concat([drawStroke]) : currentStrokes();
+  for (const stroke of strokes) addStrokeLine(stroke);
+}
 function pushDrawHistory(strokes) {
   drawHistory = drawHistory.slice(0, drawIndex + 1);
   drawHistory.push(strokes);
   drawIndex = drawHistory.length - 1;
   syncDrawButtons();
-  paintDraw();
-}
-function paintDraw() {
-  const width = drawCanvas.clientWidth;
-  const height = drawCanvas.clientHeight;
-  const dpr = drawCanvas.width / Math.max(1, width);
-  drawCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  drawCtx.clearRect(0, 0, width, height);
-  drawCtx.lineCap = 'round';
-  drawCtx.lineJoin = 'round';
-  const strokes = drawStroke ? currentStrokes().concat([drawStroke]) : currentStrokes();
-  for (const stroke of strokes) {
-    if (!stroke.length) continue;
-    drawCtx.beginPath();
-    drawCtx.moveTo(stroke[0].x * width, stroke[0].y * height);
-    for (let i = 1; i < stroke.length; i++) {
-      drawCtx.lineTo(stroke[i].x * width, stroke[i].y * height);
-    }
-    if (stroke.length === 1) {
-      drawCtx.lineTo(stroke[0].x * width + 0.01, stroke[0].y * height);
-    }
-    drawCtx.strokeStyle = 'rgba(5, 7, 12, 0.7)';
-    drawCtx.lineWidth = 5;
-    drawCtx.stroke();
-    drawCtx.strokeStyle = DRAW_COLOR;
-    drawCtx.lineWidth = 3;
-    drawCtx.stroke();
-  }
+  rebuildDrawLines();
 }
 function resizeDrawSurface() {
   if (!drawCanvas) return;
-  const width = Math.max(1, stage.clientWidth);
-  const height = Math.max(1, stage.clientHeight);
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const pixelW = Math.max(1, Math.round(width * dpr));
-  const pixelH = Math.max(1, Math.round(height * dpr));
-  if (drawCanvas.width !== pixelW || drawCanvas.height !== pixelH) {
-    drawCanvas.width = pixelW;
-    drawCanvas.height = pixelH;
-  }
-  paintDraw();
+  syncDrawResolution();
 }
-function drawPoint(event) {
-  const rect = drawCanvas.getBoundingClientRect();
-  return {
-    x: (event.clientX - rect.left) / Math.max(1, rect.width),
-    y: (event.clientY - rect.top) / Math.max(1, rect.height)
-  };
+function hitGlobe(event) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  drawNdc.x = ((event.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+  drawNdc.y = -((event.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
+  drawRaycaster.setFromCamera(drawNdc, camera);
+  if (!drawRaycaster.ray.intersectSphere(drawSphere, drawHit)) return null;
+  globe.updateWorldMatrix(true, false);
+  globe.worldToLocal(drawHit);
+  drawHit.normalize().multiplyScalar(DRAW_R);
+  return { x: drawHit.x, y: drawHit.y, z: drawHit.z };
 }
 function setDrawing(on) {
   drawingOn = on;
@@ -1332,11 +1350,12 @@ function finishDrawStroke() {
   if (!drawStroke) return;
   const stroke = drawStroke;
   drawStroke = null;
+  drawScreen = null;
   if (!stroke.length) {
-    paintDraw();
+    rebuildDrawLines();
     return;
   }
-  pushDrawHistory(currentStrokes().concat([stroke]));
+  pushDrawHistory(currentStrokes().concat([copyStroke(stroke)]));
 }
 drawToggle.addEventListener('click', (event) => {
   event.stopPropagation();
@@ -1345,42 +1364,48 @@ drawToggle.addEventListener('click', (event) => {
 drawUndoBtn.addEventListener('click', () => {
   if (drawIndex === 0) return;
   drawStroke = null;
+  drawScreen = null;
   drawIndex -= 1;
   syncDrawButtons();
-  paintDraw();
+  rebuildDrawLines();
 });
 drawRedoBtn.addEventListener('click', () => {
   if (drawIndex >= drawHistory.length - 1) return;
   drawStroke = null;
+  drawScreen = null;
   drawIndex += 1;
   syncDrawButtons();
-  paintDraw();
+  rebuildDrawLines();
 });
 drawClearBtn.addEventListener('click', () => {
   if (!currentStrokes().length) return;
   drawStroke = null;
+  drawScreen = null;
   pushDrawHistory([]);
 });
 drawCanvas.addEventListener('pointerdown', (event) => {
   if (!drawingOn || event.button !== 0) return;
   event.preventDefault();
+  const point = hitGlobe(event);
+  if (!point) return;
   try { drawCanvas.setPointerCapture(event.pointerId); } catch (err) {}
-  drawStroke = [drawPoint(event)];
-  paintDraw();
+  drawStroke = [point];
+  drawScreen = { x: event.clientX, y: event.clientY };
+  rebuildDrawLines();
 });
 drawCanvas.addEventListener('pointermove', (event) => {
   if (!drawStroke) return;
-  const point = drawPoint(event);
-  const prev = drawStroke[drawStroke.length - 1];
-  const rect = drawCanvas.getBoundingClientRect();
-  const dx = (point.x - prev.x) * rect.width;
-  const dy = (point.y - prev.y) * rect.height;
-  if (Math.hypot(dx, dy) < 1.2) return;
+  if (drawScreen && Math.hypot(event.clientX - drawScreen.x, event.clientY - drawScreen.y) < 1.2) return;
+  const point = hitGlobe(event);
+  if (!point) {
+    finishDrawStroke();
+    return;
+  }
   drawStroke.push(point);
-  paintDraw();
+  drawScreen = { x: event.clientX, y: event.clientY };
+  rebuildDrawLines();
 });
 function endDrawPointer(event) {
-  if (!drawStroke) return;
   try {
     if (drawCanvas.hasPointerCapture(event.pointerId)) drawCanvas.releasePointerCapture(event.pointerId);
   } catch (err) {}
